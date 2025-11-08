@@ -1,0 +1,568 @@
+---
+title: "HPV VACCINATION"
+author: "Group 4"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r}
+# Load required libraries
+library(dplyr)        # For data manipulation
+library(ggplot2)      # For plotting infection trends
+library(tibble)       # For cleaner data frames
+library(DiagrammeR)   # For drawing the SEIRV diagram
+
+# Set seed for reproducibility
+set.seed(123)
+```
+
+```{r}
+###SEIRV Model Structure
+grViz("digraph flowchart {
+  graph [layout = dot, rankdir = LR]
+  node [fontname = Helvetica, shape = rectangle]
+
+  S  [label = 'Susceptible']
+  E  [label = 'Exposed']
+  I  [label = 'Infected']
+  R  [label = 'Recovered']
+  V  [label = 'Vaccinated']
+  S_R [label = 'Reinfected (Susceptible)']
+
+  S  -> E  [label = 'Infection']
+  E  -> I  [label = 'Incubation']
+  I  -> R  [label = 'Recovery']
+  R  -> S_R [label = 'Reinfection']
+  S  -> V  [label = 'Vaccination']
+  V  -> S  [label = 'Partial Immunity', style = dashed]
+}")
+```
+
+[**EXPLANATION OF THE CODE**]{.underline}
+
+### [SEIRV Model Structure]{.underline}
+
+This diagram shows how people move between different health states in the simulation:
+
+S – Susceptible: A person who has never had HPV and is at risk of getting it.
+
+Can become Exposed (E) if infected
+
+Or be Vaccinated (V)
+
+E – Exposed: The person has come into contact with the virus but is not yet sick.
+
+Moves to Infected (I) after an incubation period
+
+I – Infected: The person is now sick and can spread the virus.
+
+Eventually becomes Recovered (R)
+
+R – Recovered: The person has healed from HPV.
+
+May later get Reinfected (S_R)
+
+V – Vaccinated: The person has been immunized.
+
+In some cases, may still become Susceptible (S) again due to partial immunity wearing off
+
+S_R – Reinfected: A recovered person who became susceptible again and caught the infection.
+
+Each arrow in the diagram shows how people move from one state to another —,like from Susceptible to Infected, or from Infected to Recovered.
+
+```{r}
+#Initialize Agent-Based Population
+N <- 2000
+pop <- tibble(
+  id = 1:N,
+  age = sample(10:30, N, replace = TRUE),
+  sex = sample(c("F", "M"), N, replace = TRUE),
+  state = sample(c("S", "E", "I", "R"), N, replace = TRUE, prob = c(0.85, 0.05, 0.05, 0.05)),
+  vaccinated = FALSE
+)
+head(pop)
+```
+
+[**EXPLANATION OF THE CODE**]{.underline}
+
+This code creates a simulated population of 2,000 individuals, each representing a separate agent in the model. Every person is assigned a unique ID, an age randomly selected between 10 and 30 years, and a randomly assigned sex (either female "F" or male "M"). Each agent is also given an initial health state using the SEIRV model, where most individuals (85%) start as susceptible, while smaller proportions start as exposed (5%), infected (5%), or recovered (5%). Additionally, all agents are initially marked as unvaccinated. This population serves as the starting point for simulating how HPV spreads and how vaccination impacts different individuals over time.
+
+```{r}
+# Gradual Vaccination Strategy (ABM Style)
+vaccination_policy <- function(pop, year) {
+  rate <- case_when(
+    year == 2024 ~ 0.05,
+    year == 2025 ~ 0.10,
+    year == 2026 ~ 0.20,
+    year == 2027 ~ 0.30,
+    year == 2028 ~ 0.40,
+    year == 2029 ~ 0.50,
+    year == 2030 ~ 0.75,
+    year >= 2031 ~ 1.00,
+    TRUE ~ 0
+  )
+
+  if (year < 2029) {
+    eligible <- pop %>% filter(sex == "F", age %in% 12:14, !vaccinated, state == "S")
+  } else {
+    eligible <- pop %>% filter(((sex == "F" & age %in% 12:14) | (sex == "M" & age == 12)), !vaccinated, state == "S")
+  }
+
+  n_to_vaccinate <- round(rate * nrow(eligible))
+  chosen <- sample(eligible$id, size = min(n_to_vaccinate, nrow(eligible)))
+  pop$vaccinated[pop$id %in% chosen] <- TRUE
+  pop$state[pop$id %in% chosen] <- "V"
+  return(pop)
+}
+vaccination_policy
+```
+
+[**EXPLANATION OF THE CODE**]{.underline}
+
+This function defines a gradual vaccination strategy that mimics real-life policy rollouts. It starts by setting the vaccination rate based on the current year, beginning with 5% in 2024 and progressively increasing to 100% by 2031. The policy targets specific groups over time. From 2024 to 2028, only girls aged 12 to 14 are considered eligible for vaccination. Starting in 2029, the policy expands to include both girls aged 12 to 14 and boys aged exactly 12 years. Within each eligible group, a sample of individuals—based on the set vaccination rate for that year—is randomly selected for vaccination. These selected individuals are marked as vaccinated and moved to the “V” (Vaccinated) state. This approach allows for a realistic, year-by-year rollout of the HPV vaccine, targeting high-risk groups first and gradually scaling up to full coverage.
+
+```{r}
+# SEIRV Transitions with Agent Contact
+transition <- function(pop) {
+  # E → I (incubation)
+  e_ids <- which(pop$state == "E")
+  pop$state[e_ids] <- ifelse(runif(length(e_ids)) < 0.6, "I", "E")
+
+  # I → R (recovery)
+  i_ids <- which(pop$state == "I")
+  pop$state[i_ids] <- ifelse(runif(length(i_ids)) < 0.4, "R", "I")
+
+  # R → S (reinfection)
+  r_ids <- which(pop$state == "R")
+  reinfection_rate <- 0.1
+  pop$state[r_ids] <- ifelse(runif(length(r_ids)) < reinfection_rate, "S", "R")
+
+  # S → E (infection from contact)
+  s_ids <- which(pop$state == "S")
+  contact_ids <- sample(pop$id, length(s_ids), replace = TRUE)
+  infectors <- pop[match(contact_ids, pop$id), ]
+  transmit <- ifelse(infectors$state == "I", runif(length(s_ids)) < 0.2, FALSE)
+  pop$state[s_ids[transmit]] <- "E"
+
+  # V → E (partial immunity breach)
+  v_ids <- which(pop$state == "V")
+  v_contact_ids <- sample(pop$id, length(v_ids), replace = TRUE)
+  v_infectors <- pop[match(v_contact_ids, pop$id), ]
+  v_transmit <- ifelse(v_infectors$state == "I", runif(length(v_ids)) < 0.05, FALSE)
+  pop$state[v_ids[v_transmit]] <- "E"
+
+  return(pop)
+}
+transition
+
+```
+
+[**EXPLANATION OF THE CODE**]{.underline}
+
+This function defines how individuals move between health states during each simulation step, based on disease dynamics and random interactions. First, exposed individuals (`E`) have a 60% chance of becoming infected (`I`), representing the incubation period. Infected individuals (`I`) have a 40% chance of recovering (`R`). Recovered individuals (`R`) can become susceptible (`S`) again with a 10% reinfection probability, simulating waning immunity. For susceptible individuals (`S`), each one is randomly paired with another person in the population. If their contact is infected, there’s a 20% chance of becoming exposed (`E`). Finally, vaccinated individuals (`V`) can still get infected, though at a much lower chance (5%), reflecting partial immunity. This entire function models how HPV spreads and evolves through the population over time, using agent-level probabilities and contact-based transmission.
+
+```{r}
+#Run Simulation (2024–2032)
+years <- 2024:2032
+state_counts <- list()
+
+for (year in years) {
+  pop <- vaccination_policy(pop, year)
+  pop <- transition(pop)
+  count <- pop %>% count(state) %>% mutate(year = year)
+  state_counts[[as.character(year)]] <- count
+}
+
+results <- bind_rows(state_counts)
+head(results)
+```
+
+[**EXPLANATION OF THE CODE**]{.underline}
+
+This block of code runs the full simulation from the year 2024 to 2032. For each year in that range, the model first applies the vaccination policy to the eligible population based on that year’s coverage rate. Then, it simulates how the disease spreads and progresses through the population using the transition function. After applying both vaccination and transitions for the year, it counts how many individuals are in each health state (S, E, I, R, V) and stores that information along with the corresponding year. All the yearly results are collected in a list, which is then combined into a single data frame called results. This final data frame shows how the distribution of health states changes over time and serves as the main output for plotting and analysis.
+
+```{r}
+# Plot Simulation Results with Improved Styling
+ggplot(results, aes(x = year, y = n, color = state)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 2) +
+  scale_color_brewer(palette = "Set1") +
+  labs(
+    title = "HPV SEIRV + ABM Hybrid Simulation (2024–2032)",
+    subtitle = "With Reinfection & Partial Vaccine Immunity",
+    x = "Year",
+    y = "Number of Individuals"
+  ) +
+  theme_minimal(base_size = 14)
+
+```
+
+[**EXPLANATION OF THE CODE**]{.underline}
+
+This code generates a line plot that visualizes how the number of individuals in each health state (Susceptible, Exposed, Infected, Recovered, and Vaccinated) changes from the year 2024 to 2032. It uses the ggplot2 package to create smooth and informative visuals. Each line represents a different health state, with colored points marking the values for each year. The scale_color_brewer() function applies a clean and professional color palette, and the labels clearly indicate what the chart shows. Overall, the plot helps communicate the effects of vaccination, reinfection, and disease spread over time in a visually appealing and easy-to-understand format.
+
+This hybrid simulation integrates the SEIRV framework with ABM-style transitions and a gradual vaccination rollout. The model allows observation of how phased, population-targeted interventions influence HPV infection dynamics over time.
+
+[**INTERPRETATION OF THE OUTPUT**]{.underline}
+
+### [**Interpretation of the HPV SEIRV + ABM Simulation Chart (2024–2032)**]{.underline}
+
+This graph shows how the number of individuals in each health state changes from 2024 to 2032 as the HPV vaccination program is rolled out.
+
+**S (Susceptible - purple line):** This group starts off as the largest. Over time, the number slightly decreases as more people get vaccinated or infected.
+
+**V (Vaccinated - orange line):** This line rises steadily each year. It shows the success of the gradual vaccination strategy , more people, especially girls and later boys, are getting vaccinated each year.
+
+**E (Exposed - red line):** This line stays relatively low. It means fewer people are being newly exposed to the virus, likely due to increased vaccination and reduced spread.
+
+**I (Infected - blue line):** This line is also low and decreases over time. This suggests that the number of active infections is reducing as vaccination and immunity in the population increase.
+
+**R (Recovered - green line):** The number of recovered individuals rises early on and then levels off, indicating that some people got infected and recovered but reinfection remains limited.
+
+The vaccination program appears to be working effectively. As more individuals receive the vaccine over the years, the number of new infections continues to decline. Most of the population either remains susceptible or transitions into the vaccinated group, with fewer people passing through the exposed, infected, or recovered states. This results in a stable and controlled curve, indicating that the spread of HPV is being gradually suppressed as vaccination coverage increases.
+
+```{r}
+set.seed(123)
+
+```
+
+```{r}
+# Initialize Population
+init_population <- function(N = 2000) {
+  tibble(
+    id = 1:N,
+    age = sample(10:30, N, replace = TRUE),
+    sex = sample(c("F", "M"), N, replace = TRUE),
+    state = sample(c("S", "E", "I", "R"), N, replace = TRUE, prob = c(0.85, 0.05, 0.05, 0.05)),
+    vaccinated = FALSE,#none of the individuals are vaccinated.
+    cancer = FALSE#no one in the population has developed cancer.
+  )
+}
+```
+
+[**CODE EXPLANATION**]{.underline}
+
+The function `init_population` initializes a synthetic population for the simulation. It takes an optional parameter, `N`, which defines the total number of individuals in the population (default is 2000). Each individual is assigned a unique identifier from 1 to N. Their age is randomly selected between 10 and 30 years old, with replacement allowing repeated ages. Each person is also randomly assigned a sex, either "F" (female) or "M" (male). The individuals are then randomly assigned one of four health states: Susceptible (S), Exposed (E), Infected (I), or Recovered (R). The probabilities for these states are set so that 85% of individuals start as susceptible, with 5% each starting as exposed, infected, or recovered.
+
+```{r}
+# Transition Function
+transition <- function(pop) {
+  e_ids <- which(pop$state == "E")
+  pop$state[e_ids] <- ifelse(runif(length(e_ids)) < 0.6, "I", "E")
+
+  i_ids <- which(pop$state == "I")
+  # Some infected may develop "cancer" if they stay infected multiple years
+  develop_cancer <- runif(length(i_ids)) < 0.02
+  pop$cancer[i_ids] <- pop$cancer[i_ids] | develop_cancer
+  pop$state[i_ids] <- ifelse(runif(length(i_ids)) < 0.4, "R", "I")
+
+  s_ids <- which(pop$state == "S")
+  contact_ids <- sample(pop$id, length(s_ids), replace = TRUE)
+  infectors <- pop[match(contact_ids, pop$id), ]
+  transmit <- ifelse(infectors$state == "I", runif(length(s_ids)) < 0.2, FALSE)
+  pop$state[s_ids[transmit]] <- "E"
+
+  return(pop)
+}
+```
+
+[**CODE EXPLANATION**]{.underline}
+
+The `transition` function updates the health states of individuals based on infection dynamics over a single time step. Exposed individuals (E) have a 60% chance of transitioning to an infected state (I). Infected individuals (I) have a 40% chance of recovering (R), while the rest remain infected. Additionally, there is a 2% chance each year for infected individuals to develop cancer. Susceptible individuals (S) can become exposed (E) if they "contact" an infected person, with a 20% chance of transmission. This function also logs infection events for later analysis.
+
+```{r}
+# Vaccination Strategies
+vaccination_policy <- function(pop, year, strategy) {
+  if (strategy == "none") return(pop)  # No vaccination (baseline)
+
+  if (strategy == "girls_routine") {
+    if (year >= 2024) {
+      eligible <- pop %>% filter(sex == "F", age %in% 12:14, !vaccinated, state == "S")
+      n_to_vaccinate <- round(0.50 * nrow(eligible))
+      chosen <- sample(eligible$id, size = min(n_to_vaccinate, nrow(eligible)))
+      pop$vaccinated[pop$id %in% chosen] <- TRUE
+      pop$state[pop$id %in% chosen] <- "V"
+    }
+  }
+
+  if (strategy == "catch_up" && year == 2024) {
+    eligible <- pop %>% filter(sex == "F", age %in% 15:24, !vaccinated, state == "S")
+    chosen <- sample(eligible$id, size = min(round(0.75 * nrow(eligible)), nrow(eligible)))
+    pop$vaccinated[pop$id %in% chosen] <- TRUE
+    pop$state[pop$id %in% chosen] <- "V"
+  }
+
+  if (strategy == "boys_routine") {
+    if (year >= 2024) {
+      eligible <- pop %>% filter(sex == "M", age == 12, !vaccinated, state == "S")
+      n_to_vaccinate <- round(0.50 * nrow(eligible))
+      chosen <- sample(eligible$id, size = min(n_to_vaccinate, nrow(eligible)))
+      pop$vaccinated[pop$id %in% chosen] <- TRUE
+      pop$state[pop$id %in% chosen] <- "V"
+    }
+  }
+
+  if (strategy == "combined") {
+    pop <- vaccination_policy(pop, year, "girls_routine")
+    pop <- vaccination_policy(pop, year, "boys_routine")
+    pop <- vaccination_policy(pop, year, "catch_up")
+  }
+
+  return(pop)
+}
+
+```
+
+[**Purpose**]{.underline}
+
+The `vaccination_policy` function takes in the current population dataframe (`pop`), the current year of the simulation (`year`), and the vaccination strategy being applied (`strategy`). It updates the vaccination status of individuals in the population based on the specified strategy, changing their state to "V" (Vaccinated). The function implements different vaccination approaches, such as gradual vaccination or targeted vaccination for specific age groups and sexes, depending on the strategy chosen.
+
+[**Vaccination Strategies Handled**]{.underline}
+
+The "none" strategy is the baseline where no vaccination is applied, and the population remains unchanged. The "girls_routine" strategy targets girls aged 12 to 14, starting from 2024. It filters for females (sex == "F"), aged between 12 and 14, who are not already vaccinated and are still susceptible (state == "S"). 50% of eligible girls are randomly selected and vaccinated, with their status updated to vaccinated ("V").
+
+The "catch_up" strategy is a one-time intervention executed only in 2024. It targets girls aged 15 to 24 who are susceptible and not already vaccinated. 75% of eligible girls are randomly selected and vaccinated.
+
+The "boys_routine" strategy starts in 2024 and continues in subsequent years. It targets 12-year-old boys who are male (sex == "M"), exactly 12 years old, not vaccinated, and in a susceptible state. 50% of eligible boys are randomly vaccinated.
+
+The "combined" strategy runs a combination of the three previous strategies. It first applies "girls_routine", then "boys_routine", and finally "catch_up", aiming for maximum coverage by targeting both sexes and a wide age range.
+
+```{r}
+# Run Simulation for a Given Strategy
+run_simulation <- function(strategy_name) {
+  pop <- init_population()
+  years <- 2024:2032
+  state_counts <- list()
+
+  for (year in years) {
+    pop <- vaccination_policy(pop, year, strategy_name)
+    pop <- transition(pop)
+
+    count <- pop %>%
+      count(state) %>%
+      mutate(year = year, scenario = strategy_name)
+
+    cancer_cases <- sum(pop$cancer)
+    count <- add_row(count, state = "Cancer", n = cancer_cases, year = year, scenario = strategy_name)
+    state_counts[[as.character(year)]] <- count
+  }
+
+  bind_rows(state_counts)
+}
+```
+
+[**Purpose**]{.underline}
+
+This function runs the entire simulation for one specified vaccination strategy (e.g., `"combined"`, `"girls_routine"`, etc.) across the years 2024 to 2032, and tracks the evolution of health states in the population.
+
+[**CODE EXPLANATION**]{.underline}
+
+The process starts by calling the `init_population()` function to create a simulated population with randomly assigned age, sex, and health states (S, E, I, R). For each year between 2024 and 2032, the simulation applies the vaccination strategy chosen using `vaccination_policy(pop, year, strategy_name)` and then transitions individuals between infection and recovery states using the `transition()` function.
+
+The number of individuals in each health state (S, E, I, R, V) is counted, and the total number of cancer cases is calculated from previously infected individuals. This cancer case count is added as a separate row labeled "Cancer" to the data.
+
+The state counts for each year are stored in a list (`state_counts`), with the year as the key. At the end of the simulation, all the data for each year is combined into a single data frame using `bind_rows()`, which can then be used for further analysis or visualization of trends over time.
+
+```{r}
+# Run all scenarios
+strategies <- c("none", "girls_routine", "catch_up", "boys_routine", "combined")
+results_all <- lapply(strategies, run_simulation) %>% bind_rows()
+```
+
+[**Purpose**]{.underline}
+
+To run the HPV simulation model for all vaccination strategies and combine the results into one large dataset for analysis and plotting.
+
+```{r}
+# Plotting
+ggplot(results_all %>% filter(state != "Cancer"), aes(x = year, y = n, color = state)) +
+  geom_line(size = 1.1) +
+  facet_wrap(~scenario) +
+  labs(title = "HPV SEIRV + ABM Simulation Across Strategies", y = "Individuals", x = "Year") +
+  theme_minimal()
+```
+
+Key Components of the Code: 1. Strategies:
+
+`boys_routine`: Targets boys with routine vaccination interventions.
+
+`catch_up`: Focuses on catching up to address previous gaps in vaccination coverage.
+
+`combined`: Applies combined efforts targeting both sexes for maximum impact.
+
+`girls_routine`: Specifically targets girls with routine vaccination interventions.
+
+`none`: Reflects a scenario with no vaccination intervention at all.
+
+2.  **Simulation States:**
+
+-   S (Susceptible): Individuals at risk of HPV infection.
+-   E (Exposed): Individuals exposed to HPV but not yet infectious.
+-   I (Infected): Those actively infected and able to transmit HPV.
+-   R (Recovered): Individuals who have recovered and are presumably immune.
+-   V (Vaccinated): Individuals vaccinated against HPV.
+
+3.  **Timeline**: The x-axis spans from 2024 to 2032, showing how the various states evolve over time.
+
+4.  **Visualization**: The subplots indicate how each vaccination strategy affects the population's distribution across these states.
+
+Observations: - Combined Strategy: Shows a significant reduction in the number of susceptible and exposed individuals over time, highlighting its effectiveness.
+
+None" Strategy: Leads to an increasing number of infected individuals, as no interventions curb the spread.
+
+Routine Interventions for Boys or Girls: Help reduce the number of susceptible individuals but are not as impactful as the combined approach.
+
+Catch-Up Strategy: Moderately reduces the susceptible population but doesn't outperform the combined strategy.
+
+```{r}
+# Cancer trend separately
+ggplot(results_all %>% filter(state == "Cancer"), aes(x = year, y = n, color = scenario)) +
+  geom_line(size = 1.3) +
+  labs(title = "Estimated Cancer Cases by Strategy", y = "Cumulative Cancer Cases", x = "Year") +
+  theme_minimal()
+
+```
+
+[**EXPLANATION OF THE CODE**]{.underline}
+
+This code creates a line graph that shows how the number of estimated cancer cases changes over time under different vaccination strategies. It filters the data to focus only on individuals in the **"Cancer"** state, then uses ggplot2 to draw lines that track cancer cases from year to year. Each line represents a different scenario (for example, with or without vaccination, or different rollout plans), so you can compare the effectiveness of each strategy. The graph helps visualize which vaccination approach leads to fewer cancer cases over time, making it easier to see which one is most effective.
+
+[**INTERPRETATION OF THE OUTPUT**]{.underline}
+
+This graph illustrates the projected cumulative number of cancer cases from 2024 to 2032 based on five different strategies, represented by color-coded lines:
+
+1.  boys_routine (red): This strategy specifically targets boys for routine interventions. It shows a gradual increase in cumulative cancer cases over time, though not as high as some other strategies.
+
+2.  catch_up (green): This line reflects a strategy aimed at catching up on previous gaps in interventions. It results in moderate cumulative cancer cases, ending around 7 by 2032.
+
+3.  combined (yellow): This strategy combines efforts for both sexes and demonstrates the most effective impact, as it leads to the lowest number of cancer cases, staying below 5 throughout the timeline.
+
+4.  girls_routine (blue): A strategy focusing on routine interventions for girls. It closely follows the trajectory of the boys_routine line but is slightly higher in cumulative cases.
+
+5.  none (pink): This represents the absence of any intervention and consequently shows the highest number of cumulative cancer cases, reaching approximately 10 by 2032.
+
+[**Key Takeaways:**]{.underline}
+
+The combined strategy (yellow) is the most effective, minimizing the cumulative cancer cases.
+
+The none (pink) line highlights the stark contrast of doing nothing, leading to the most significant increase in cases.
+
+Routine interventions for boys and girls separately yield moderate results, but combining strategies proves to be the most impactful.
+
+```{r}
+infection_log <- tibble(
+  year = integer(),   # To record the year of infection
+  id = integer(),     # The ID of the infected individual
+  age = integer(),    # The individual's age at infection
+  sex = character()   # The individual's sex (M or F)
+)
+
+```
+
+```{r}
+vaccination_policy <- function(pop, year, strategy = "gradual") {
+  if (strategy == "gradual") {
+    coverage <- min(0.1 + 0.05 * (year - 2024), 0.9)  # Starts at 10%, increases by 5% per year
+    eligible <- pop %>% filter(age == 12 & sex == "F" & vaccinated == FALSE)
+    n_vax <- round(nrow(eligible) * coverage)
+    vax_ids <- sample(eligible$id, n_vax)
+    pop$vaccinated[pop$id %in% vax_ids] <- TRUE
+  }
+  return(pop)
+}
+
+```
+
+[**Purpose**]{.underline}
+
+This function is useful for simulating a gradual introduction of a vaccination program over time, with increasing coverage as the years progress. It can be modified to adapt to other strategies by changing the parameters or logic.
+
+[**CODE EXPLANATION**]{.underline}
+
+This function, `vaccination_policy`, that implements a gradual vaccination strategy. The strategy starts by vaccinating 10% of eligible individuals and increases the coverage by 5% each year until it reaches 90%. It specifically targets 12-year-old girls who are not yet vaccinated. For each year, the number of individuals to vaccinate is calculated based on the coverage percentage for that year, and a random sample of eligible individuals is selected to receive the vaccine. The vaccination status of those individuals is then updated.
+
+```{r}
+transition <- function(pop, year) {
+  e_ids <- which(pop$state == "E")
+  pop$state[e_ids] <- ifelse(runif(length(e_ids)) < 0.6, "I", "E")
+
+  i_ids <- which(pop$state == "I")
+  pop$state[i_ids] <- ifelse(runif(length(i_ids)) < 0.4, "R", "I")
+
+  s_ids <- which(pop$state == "S")
+  contact_ids <- sample(pop$id, length(s_ids), replace = TRUE)
+  infectors <- pop[match(contact_ids, pop$id), ]
+  transmit <- ifelse(infectors$state == "I", runif(length(s_ids)) < 0.2, FALSE)
+  newly_exposed <- s_ids[transmit]
+  pop$state[newly_exposed] <- "E"
+
+  # Log infections
+  if (length(newly_exposed) > 0) {
+    log_entries <- pop %>%
+      filter(id %in% pop$id[newly_exposed]) %>%
+      select(id, age, sex) %>%
+      mutate(year = year)
+    
+    infection_log <<- bind_rows(infection_log, log_entries)
+  }
+
+  return(pop)
+}
+
+```
+
+[**CODE EXPLANATION**]{.underline}
+
+The `transition` function models the progression of individuals within a population through different states of infection. First, it updates the **exposed (E)** individuals to become infected (**I**) based on a 60% probability. Next, it transitions **infected (I)** individuals to **recovered (R)** with a 40% chance. For **susceptible (S)** individuals, it randomly samples contacts from the population and checks if any of the infected individuals transmit the infection, updating the susceptible individuals to the exposed state (**E**) with a 20% chance. If any new individuals are exposed, their details (ID, age, sex) are logged with the current year. The function returns the updated population.
+
+```{r}
+
+for (year in years) {
+  pop <- vaccination_policy(pop, year)
+  pop <- transition(pop, year)
+  count <- pop %>% count(state) %>% mutate(year = year)
+  state_counts[[as.character(year)]] <- count
+}
+
+```
+
+[**CODE EXPLANATION**]{.underline}
+
+This loop runs the simulation for each year in the defined range. For each year, it first applies the `vaccination_policy` function to update the population based on the selected vaccination strategy. Then, it transitions the population using the `transition` function, which models the changes in the infection states. Afterward, it counts the number of individuals in each state and records the results, associating them with the current year. The counts for each year are stored in the `state_counts` list, which is later used to compile the results.
+
+```{r}
+# Infection by age group
+infection_log %>%
+  mutate(age_group = cut(age, breaks = c(9, 14, 19, 24, 30), labels = c("10–14", "15–19", "20–24", "25–30"))) %>%
+  count(year, age_group, sex) %>%
+  ggplot(aes(x = year, y = n, fill = sex)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~age_group) +
+  labs(
+    title = "Infections by Age Group and Sex Over Time",
+    x = "Year",
+    y = "Number of New Exposures"
+  ) +
+  theme_minimal()
+
+```
+
+[**INTERPRETATION OF THE OUTPUT**]{.underline}
+
+Age Groups: The graph is divided into four panels representing specific age ranges: 10-14, 15-19, 20-24, and 25-30 years old.
+
+Year: The x-axis spans from 2024 to 2030, showcasing data for different time points.
+
+Exposures: The y-axis measures the number of new infection exposures, ranging from 0.0 to 2.0.
+
+Sex Differentiation: Bars in the graph are color-coded blue for males (M) and red for females (F).
+
+[**Observations:**]{.underline}
+
+Each age group shows variability in infection exposures across years.
+
+In the 10-14 age group, males dominate with new exposures appearing in 2024, 2026, and 2028.
+
+In the 25-30 age group, both sexes show new exposures males in 2024 and females in 2028.
+
+The data could be helpful for public health professionals to identify trends and focus interventions based on age and sex.
